@@ -25,6 +25,17 @@ The metainfo parser extracts and validates all metadata from `.torrent` files:
 - **Parse tracker URLs** (primary + announce-list tiers)
 - **Strict validation** with comprehensive error handling
 
+### ✅ Completed: Milestone 3 - Multi-file Storage
+
+The storage manager handles writing downloaded pieces to disk with proper multi-file support:
+
+- **Global address space mapping** - files treated as contiguous byte array
+- **Piece spanning** - handles pieces that cross file boundaries
+- **Safe path handling** - prevents directory traversal and path escape attacks
+- **File preallocation** - creates directory structure and reserves disk space
+- **Write/read operations** - at global offsets with automatic file splitting
+- **High-level API** - `TorrentStorage` class for piece and block management
+
 ## Installation
 
 ```bash
@@ -78,17 +89,12 @@ for file_spec in meta.files:
 
 ### Command-Line Tools
 
-```bashmetainfo.py         # ✅ .torrent parser + infohash
-│   ├── constants.py        # Common constants
-│   └── utils.py            # Utility functions
-├── tests/
-│   ├── __init__.py
-│   ├── test_bencode.py     # ✅ Comprehensive bencode tests
-│   └── test_metainfo.py    # ✅ Metainfo parser tests
-├── create_test_torrents.py # Helper to create test torrents
-├── inspect_torrent.py      # CLI tool to inspect torrents
-├── pyproject.toml          # Project configuration
-├── .gitignore
+```bash
+# Create test torrent files
+python create_test_torrents.py
+
+# Inspect any torrent file
+python inspect_torrent.py path/to/file.torrent
 ```
 
 ## Testing
@@ -104,6 +110,8 @@ pytest --cov=bt --cov-report=html
 
 # Run specific test file
 pytest tests/test_bencode.py
+pytest tests/test_metainfo.py
+pytest tests/test_storage.py
 ```
 
 ## Project Structure
@@ -113,22 +121,34 @@ BittorentClient/
 ├── bt/
 │   ├── __init__.py
 │   ├── bencode.py          # ✅ Bencode encoding/decoding
+│   ├── metainfo.py         # ✅ .torrent parser + infohash
+│   ├── storage.py          # ✅ Multi-file storage manager
 │   ├── constants.py        # Common constants
 │   └── utils.py            # Utility functions
 ├── tests/
 │   ├── __init__.py
-│   └── test_bencode.py     # ✅ Comprehensive bencode tests
+│   ├── test_bencode.py     # ✅ Comprehensive bencode tests
+│   ├── test_metainfo.py    # ✅ Metainfo parser tests
+│   └── test_storage.py     # ✅ Storage manager tests
+├── create_test_torrents.py # Helper to create test torrents
+├── inspect_torrent.py      # CLI tool to inspect torrents
 ├── pyproject.toml          # Project configuration
+├── .gitignore
 └── README.md
-```x
+```
 
 ## Roadmap
 
 - [x] **Milestone 1**: Bencode module
-- [ ] **Milestone 2**: Metainfo parser (`.torrent` files + infohash computation)
-- [ ] **Milestone 3**: Multi-file storage with safe path handling
+- [x] **Milestone 2**: Metainfo parser (`.torrent` files + infohash computation)
+- [x] **Milestone 3**: Multi-file storage with safe path handling
 - [ ] **Milestone 4**: HTTP tracker communication
-- [ ] **Milestone 5**:s 1-2)
+- [ ] **Milestone 5**: Peer wire protocol (handshake + messages)
+- [ ] **Milestone 6**: Download pipeline (pieces, blocks, verification)
+
+## Features
+
+### Current (Milestones 1-3)
 - ✅ Bencode encode/decode with strict validation
 - ✅ Dictionary key sorting by raw bytes
 - ✅ `.torrent` file parsing
@@ -136,16 +156,14 @@ BittorentClient/
 - ✅ Single-file and multi-file torrent support
 - ✅ Piece hash extraction and validation
 - ✅ Tracker URL parsing (announce + announce-list)
+- ✅ Multi-file storage with global address space mapping
+- ✅ Piece spanning across file boundaries
+- ✅ Secure path validation (prevents traversal attacks)
+- ✅ File preallocation and directory creation
 - ✅ Comprehensive error handling
 - ✅ Full test coverage
 
 ### Planned
-- 🔲 Multi-file storage mapping with safe paths
-
-### Planned
-- 🔲 `.torrent` file parsing
-- 🔲 SHA-1 infohash computation
-- 🔲 Multi-file torrent support
 - 🔲 HTTP tracker announce
 - 🔲 Peer-to-peer communication
 - 🔲 Piece verification and assembly
