@@ -110,9 +110,9 @@ def bdecode(data: bytes) -> any:
             
             key, pos = decode_bytes(data, pos)
             
-            # Check key ordering (must be sorted)
+            # Check key ordering (must be strictly sorted, no duplicates)
             if last_key is not None and key <= last_key:
-                raise BencodeError("Invalid dictionary: keys not sorted")
+                raise BencodeError("Invalid dictionary: keys must be strictly sorted (no duplicates)")
             last_key = key
             
             # Decode value
@@ -167,6 +167,10 @@ def bencode(value: any) -> bytes:
     Raises:
         BencodeError: If value cannot be encoded
     """
+    # bool is a subclass of int in Python, so check it first
+    if isinstance(value, bool):
+        raise BencodeError("Cannot encode bool")
+    
     if isinstance(value, int):
         return b'i' + str(value).encode('ascii') + b'e'
     
