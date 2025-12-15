@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from bt.metainfo import parse_torrent, format_infohash
-from bt.tracker import announce_simple, TrackerError
+from bt.tracker import announce_simple_with_fallback, TrackerError
 
 
 def test_tracker_announce(torrent_path: str):
@@ -41,21 +41,11 @@ def test_tracker_announce(torrent_path: str):
     print(f"   Pieces: {len(meta.piece_hashes)}")
     print()
     
-    # Step 2: Check for tracker URL
-    if not meta.announce:
-        print("❌ No tracker URL found in torrent")
-        if not meta.announce_list:
-            print("   No announce-list either. Cannot proceed.")
-            return 1
-        tracker_url = None
-    else:
-        tracker_url = meta.announce
-    
-    # Collect all trackers to try (primary + announce-list)
+    # Step 2: Collect all trackers to try
     trackers_to_try = []
     
-    if tracker_url:
-        trackers_to_try.append(tracker_url)
+    if meta.announce:
+        trackers_to_try.append(meta.announce)
     
     if meta.announce_list:
         for tier in meta.announce_list:
@@ -67,54 +57,30 @@ def test_tracker_announce(torrent_path: str):
         print("❌ No trackers found in torrent")
         return 1
     
-    print(f"🌐 Found {len(trackers_to_try)} tracker(s) to try")
+    print(f"🌐 Found {len(trackers_to_try)} tracker(s)")
+    for i, url in enumerate(trackers_to_try, 1):
+        protocol = "UDP" if url.startswith('udp://') else "HTTP/HTTPS" if url.startswith(('http://', 'https://')) else "Unknown"
+        print(f"   {i}. {url} ({protocol})")
     print()
     
-    # Step 3: Try each tracker until one works
-    response = None
-    last_error = None
+    # Step 3: Announce with automatic fallback
+    print(f"📡 Announcing to trackers (with automatic fallback)...")
+    print()
     
-    for i, tracker_url in enumerate(trackers_to_try, 1):
-        print(f"📡 [{i}/{len(trackers_to_try)}] Trying tracker: {tracker_url}")
-        
-        # Determine protocol
-        if tracker_url.startswith('udp://'):
-            protocol = "UDP"
-        elif tracker_url.startswith('http://') or tracker_url.startswith('https://'):
-            protocol = "HTTP/HTTPS"
-        else:
-            print(f"   ⚠️  Unsupported protocol, skipping")
-            continue
-        
-        print(f"   Protocol: {protocol}")
-        print(f"   Announcing...")
-        
-        try:
-            response = announce_simple(
-                announce_url=tracker_url,
-                infohash=meta.infohash,
-                total_length=meta.total_length,
-                port=6881
-            )
-            print(f"   ✅ Success!")
-            break  # Got a response, stop trying
-            
-        except TrackerError as e:
-            print(f"   ❌ Failed: {e}")
-            last_error = e
-        except Exception as e:
-            print(f"   ❌ Unexpected error: {e}")
-            last_error = e
-        
-        print()
-    
-    if response is None:
+    try:
+        response, successful_url = announce_simple_with_fallback(
+            tracker_urls=trackers_to_try,
+            infohash=meta.infohash,
+            total_length=meta.total_length,
+            port=6881
+        )
+        print(f"✅ Successfully connected to: {successful_url}")
+    except TrackerError as e:
         print("=" * 70)
         print("❌ ALL TRACKERS FAILED")
         print("=" * 70)
         print()
-        if last_error:
-            print(f"Last error: {last_error}")
+        print(f"Error: {e}")
         print()
         print("This could mean:")
         print("  - All trackers are offline or unreachable")
