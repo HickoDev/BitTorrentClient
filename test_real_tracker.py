@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from bt.metainfo import parse_torrent, format_infohash
-from bt.tracker_http import announce_simple, TrackerError
+from bt.tracker import announce_simple, TrackerError
 
 
 def test_tracker_announce(torrent_path: str):
@@ -44,45 +44,83 @@ def test_tracker_announce(torrent_path: str):
     # Step 2: Check for tracker URL
     if not meta.announce:
         print("❌ No tracker URL found in torrent")
-        if meta.announce_list:
-            print(f"   Found {len(meta.announce_list)} announce-list tiers")
-            print(f"   Using first tier, first tracker")
-            tracker_url = meta.announce_list[0][0]
-        else:
+        if not meta.announce_list:
             print("   No announce-list either. Cannot proceed.")
             return 1
+        tracker_url = None
     else:
         tracker_url = meta.announce
     
-    print(f"🌐 Tracker URL: {tracker_url}")
-    print()
+    # Collect all trackers to try (primary + announce-list)
+    trackers_to_try = []
     
-    # Step 3: Announce to tracker
-    print("📡 Announcing to tracker...")
-    print("   This will send:")
-    print(f"     - Infohash: {format_infohash(meta.infohash)}")
-    print(f"     - Downloaded: 0 bytes")
-    print(f"     - Uploaded: 0 bytes")
-    print(f"     - Left: {meta.total_length:,} bytes")
-    print(f"     - Event: started")
-    print()
+    if tracker_url:
+        trackers_to_try.append(tracker_url)
     
-    try:
-        response = announce_simple(
-            announce_url=tracker_url,
-            infohash=meta.infohash,
-            total_length=meta.total_length,
-            port=6881
-        )
-    except TrackerError as e:
-        print(f"❌ Tracker announce failed: {e}")
-        return 1
-    except Exception as e:
-        print(f"❌ Unexpected error: {e}")
+    if meta.announce_list:
+        for tier in meta.announce_list:
+            for url in tier:
+                if url not in trackers_to_try:
+                    trackers_to_try.append(url)
+    
+    if not trackers_to_try:
+        print("❌ No trackers found in torrent")
         return 1
     
-    print("✅ Tracker responded successfully!")
+    print(f"🌐 Found {len(trackers_to_try)} tracker(s) to try")
     print()
+    
+    # Step 3: Try each tracker until one works
+    response = None
+    last_error = None
+    
+    for i, tracker_url in enumerate(trackers_to_try, 1):
+        print(f"📡 [{i}/{len(trackers_to_try)}] Trying tracker: {tracker_url}")
+        
+        # Determine protocol
+        if tracker_url.startswith('udp://'):
+            protocol = "UDP"
+        elif tracker_url.startswith('http://') or tracker_url.startswith('https://'):
+            protocol = "HTTP/HTTPS"
+        else:
+            print(f"   ⚠️  Unsupported protocol, skipping")
+            continue
+        
+        print(f"   Protocol: {protocol}")
+        print(f"   Announcing...")
+        
+        try:
+            response = announce_simple(
+                announce_url=tracker_url,
+                infohash=meta.infohash,
+                total_length=meta.total_length,
+                port=6881
+            )
+            print(f"   ✅ Success!")
+            break  # Got a response, stop trying
+            
+        except TrackerError as e:
+            print(f"   ❌ Failed: {e}")
+            last_error = e
+        except Exception as e:
+            print(f"   ❌ Unexpected error: {e}")
+            last_error = e
+        
+        print()
+    
+    if response is None:
+        print("=" * 70)
+        print("❌ ALL TRACKERS FAILED")
+        print("=" * 70)
+        print()
+        if last_error:
+            print(f"Last error: {last_error}")
+        print()
+        print("This could mean:")
+        print("  - All trackers are offline or unreachable")
+        print("  - Your network blocks tracker connections")
+        print("  - The torrent is very old/dead")
+        return 1
     
     # Step 4: Display results
     print("=" * 70)
