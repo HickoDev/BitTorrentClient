@@ -1,11 +1,4 @@
-"""Utility functions"""
+"""Utility functions (deprecated - use constants module)"""
+from .constants import generate_peer_id
 
-import random
-import string
-from .constants import PEER_ID_PREFIX
-
-
-def generate_peer_id() -> bytes:
-    """Generate a 20-byte peer ID"""
-    random_part = ''.join(random.choices(string.digits, k=12))
-    return PEER_ID_PREFIX + random_part.encode('ascii')
+__all__ = ['generate_peer_id']

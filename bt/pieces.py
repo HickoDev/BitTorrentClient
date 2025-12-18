@@ -298,8 +298,8 @@ class PieceManager:
         # Hash verified! Write to storage
         try:
             piece_data = piece.get_data()
-            global_offset = piece.index * self.meta.piece_length
-            self.storage.write_at_global_offset(global_offset, piece_data)
+            piece_offset = piece.index * self.meta.piece_length
+            self.storage.write_piece(piece.index, piece_data)
             
             # Mark as complete
             piece.state = PieceState.COMPLETE
