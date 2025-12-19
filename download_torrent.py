@@ -2,12 +2,16 @@
 """
 Full torrent download with progress tracking.
 Downloads all pieces from available peers.
+Optimized with request pipelining and parallel peer connections.
 """
 
 import sys
 import time
+import threading
 from pathlib import Path
-from typing import Set, Optional
+from typing import Set, Optional, Dict, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
 
 from bt.metainfo import parse_torrent_data
 from bt.tracker import announce_simple_with_fallback, TrackerError
@@ -20,11 +24,20 @@ from bt.pieces import PieceManager
 from bt.storage import TorrentStorage
 from bt.utils import generate_peer_id
 
+# Performance tuning constants
+PIPELINE_SIZE = 50# Number of block requests to pipeline
+MAX_PARALLEL_PEERS = 10 # Number of peers to download from simultaneously
+CONNECTION_TIMEOUT = 5.0  # Faster connection timeout
+
 
 def download_from_peer(peer_ip: str, peer_port: int, meta, piece_manager, peer_id: bytes, 
-                       peer_name: str, verbose: bool = False) -> int:
+                       peer_name: str, verbose: bool = False, lock: threading.Lock = None) -> int:
     """
-    Download as many pieces as possible from a single peer.
+    Download as many pieces as possible from a single peer with request pipelining.
+    
+    Optimizations:
+    - Pipelines PIPELINE_SIZE block requests ahead for reduced latency
+    - Thread-safe with lock for shared piece_manager access
     
     Returns:
         Number of pieces successfully downloaded
@@ -35,7 +48,7 @@ def download_from_peer(peer_ip: str, peer_port: int, meta, piece_manager, peer_i
         if verbose:
             print(f"  Connecting to {peer_name}...")
         
-        with PeerConnection(peer_ip, peer_port, timeout=15.0) as conn:
+        with PeerConnection(peer_ip, peer_port, timeout=CONNECTION_TIMEOUT) as conn:
             if verbose:
                 print(f"  ✓ Connected")
             
@@ -94,13 +107,19 @@ def download_from_peer(peer_ip: str, peer_port: int, meta, piece_manager, peer_i
             
             # Download loop - keep downloading until we run out of pieces
             while True:
-                # Find a piece we need that peer has
+                # Find a piece we need that peer has (thread-safe)
                 piece_to_download = None
                 
-                for piece_idx in range(len(meta.piece_hashes)):
-                    if not piece_manager.have_piece(piece_idx) and piece_idx in peer_has_pieces:
-                        piece_to_download = piece_idx
-                        break
+                if lock:
+                    lock.acquire()
+                try:
+                    for piece_idx in range(len(meta.piece_hashes)):
+                        if not piece_manager.have_piece(piece_idx) and piece_idx in peer_has_pieces:
+                            piece_to_download = piece_idx
+                            break
+                finally:
+                    if lock:
+                        lock.release()
                 
                 if piece_to_download is None:
                     # No more pieces to download from this peer
@@ -108,30 +127,60 @@ def download_from_peer(peer_ip: str, peer_port: int, meta, piece_manager, peer_i
                         print(f"  ✓ No more pieces needed from this peer")
                     break
                 
-                # Download this piece
-                piece = piece_manager.get_piece(piece_to_download)
+                # Download this piece with request pipelining
+                if lock:
+                    lock.acquire()
+                try:
+                    piece = piece_manager.get_piece(piece_to_download)
+                finally:
+                    if lock:
+                        lock.release()
                 
-                # Request all blocks
-                for block_idx, block in enumerate(piece.blocks):
+                # OPTIMIZATION: Request pipelining
+                # Send PIPELINE_SIZE requests ahead instead of waiting for each block
+                pending_blocks: deque[Tuple[int, int]] = deque()  # (begin, length) tuples
+                blocks_to_request = list(piece.blocks)
+                next_block_idx = 0
+                blocks_received = 0
+                total_blocks = len(blocks_to_request)
+                
+                # Send initial batch of requests
+                initial_batch = min(PIPELINE_SIZE, total_blocks)
+                for i in range(initial_batch):
+                    block = blocks_to_request[i]
+                    request_msg = build_request(
+                        piece_index=piece_to_download,
+                        begin=block.begin,
+                        length=block.length
+                    )
+                    conn.send_message(request_msg)
+                    pending_blocks.append((block.begin, block.length))
+                    next_block_idx += 1
+                
+                # Receive blocks and send new requests to keep pipeline full
+                timeout_count = 0
+                piece_failed = False
+                
+                while blocks_received < total_blocks and not piece_failed:
                     try:
-                        # Send request
-                        request_msg = build_request(
-                            piece_index=piece_to_download,
-                            begin=block.begin,
-                            length=block.length
-                        )
-                        conn.send_message(request_msg)
+                        msg = conn.receive_message()
                         
-                        # Wait for response
-                        timeout_count = 0
-                        while True:
-                            msg = conn.receive_message()
+                        if msg.message_id == MessageType.PIECE:
+                            piece_idx, begin, block_data = parse_piece(msg)
                             
-                            if msg.message_id == MessageType.PIECE:
-                                piece_idx, begin, block_data = parse_piece(msg)
+                            if piece_idx == piece_to_download:
+                                # Remove from pending
+                                try:
+                                    pending_blocks.remove((begin, len(block_data)))
+                                except ValueError:
+                                    pass  # Block not in pending, might be duplicate
                                 
-                                if piece_idx == piece_to_download:
+                                # Add block to piece manager (thread-safe)
+                                if lock:
+                                    lock.acquire()
+                                try:
                                     result = piece_manager.add_block(piece_idx, begin, block_data)
+                                    blocks_received += 1
                                     
                                     if result is not None:
                                         # Piece complete!
@@ -142,32 +191,46 @@ def download_from_peer(peer_ip: str, peer_port: int, meta, piece_manager, peer_i
                                         print(f"✅ Piece {piece_to_download:4d} | {completion:6.2f}% | "
                                               f"{stats['complete']:4d}/{stats['total_pieces']:4d} | "
                                               f"From: {peer_name}")
-                                        break
-                                    
-                                    break  # Go to next block
-                            
-                            elif msg.message_id == MessageType.CHOKE:
-                                # Peer choked us, stop downloading
-                                if verbose:
-                                    print(f"  ✗ Peer choked us")
-                                return pieces_downloaded
-                            
-                            elif msg.message_id is None:
-                                timeout_count += 1
-                                if timeout_count > 3:
-                                    if verbose:
-                                        print(f"  ✗ Too many keep-alives")
-                                    return pieces_downloaded
-                                continue
+                                finally:
+                                    if lock:
+                                        lock.release()
+                                
+                                # Send next request to keep pipeline full
+                                if next_block_idx < total_blocks:
+                                    block = blocks_to_request[next_block_idx]
+                                    request_msg = build_request(
+                                        piece_index=piece_to_download,
+                                        begin=block.begin,
+                                        length=block.length
+                                    )
+                                    conn.send_message(request_msg)
+                                    pending_blocks.append((block.begin, block.length))
+                                    next_block_idx += 1
                         
-                        if result is not None:
-                            break
+                        elif msg.message_id == MessageType.CHOKE:
+                            # Peer choked us, stop downloading
+                            if verbose:
+                                print(f"  ✗ Peer choked us")
+                            return pieces_downloaded
+                        
+                        elif msg.message_id is None:
+                            # Keep-alive
+                            timeout_count += 1
+                            if timeout_count > 10:
+                                if verbose:
+                                    print(f"  ✗ Too many keep-alives")
+                                piece_failed = True
+                                break
                     
                     except Exception as e:
                         if verbose:
-                            print(f"  ✗ Error on block: {e}")
-                        # Error on this piece, try next piece
+                            print(f"  ✗ Error receiving block: {e}")
+                        piece_failed = True
                         break
+                
+                if piece_failed:
+                    # Failed on this piece, try next piece
+                    continue
                 
     except Exception as e:
         if verbose:
@@ -249,30 +312,50 @@ def download_torrent(torrent_path: str, output_dir: str = None) -> int:
     piece_manager = PieceManager(meta, storage)
     
     print("=" * 70)
-    print("DOWNLOADING")
+    print("DOWNLOADING (Optimized: Pipelining + Parallel Peers)")
     print("=" * 70)
     print()
     
-    # Download from peers
+    # Download from peers with parallelization
     start_time = time.time()
-    peer_attempts = 0
+    peer_lock = threading.Lock()  # Lock for thread-safe piece_manager access
     max_peers = len(response.peers)
     
-    for peer_ip, peer_port in response.peers:
-        # Check if complete
-        if piece_manager.is_complete():
-            break
+    # OPTIMIZATION: Parallel peer connections
+    # Use ThreadPoolExecutor to download from multiple peers simultaneously
+    total_peers_used = 0
+    
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL_PEERS) as executor:
+        # Submit download tasks for multiple peers
+        futures = {}
+        peers_to_try = min(MAX_PARALLEL_PEERS * 3, max_peers)  # Try 3x more peers than workers
         
-        peer_attempts += 1
-        peer_name = f"{peer_ip}:{peer_port}"
+        for peer_ip, peer_port in response.peers[:peers_to_try]:
+            peer_name = f"{peer_ip}:{peer_port}"
+            # Only verbose for first few peers
+            verbose = (len(futures) < 3) or (max_peers == 1)
+            
+            future = executor.submit(
+                download_from_peer,
+                peer_ip, peer_port, meta, piece_manager, peer_id, peer_name, verbose, peer_lock
+            )
+            futures[future] = peer_name
+            total_peers_used += 1
         
-        # Try downloading from this peer (verbose for first 3 peers or if only 1 peer)
-        verbose = (peer_attempts <= 3) or (max_peers == 1)
-        pieces_downloaded = download_from_peer(
-            peer_ip, peer_port, meta, piece_manager, peer_id, peer_name, verbose
-        )
-        
-        # If we got pieces, great! If not, try next peer silently
+        # Wait for all downloads to complete
+        for future in as_completed(futures):
+            peer_name = futures[future]
+            try:
+                pieces_downloaded = future.result()
+                # Check if download is complete
+                if piece_manager.is_complete():
+                    # Cancel remaining futures
+                    for f in futures:
+                        if not f.done():
+                            f.cancel()
+                    break
+            except Exception as e:
+                print(f"  ✗ Peer {peer_name} failed: {e}")
     
     elapsed = time.time() - start_time
     
@@ -288,8 +371,11 @@ def download_torrent(torrent_path: str, output_dir: str = None) -> int:
     print(f"Pieces: {stats['complete']}/{stats['total_pieces']}")
     print(f"Downloaded: {stats['complete'] * meta.piece_length:,} bytes")
     print(f"Time: {elapsed:.1f}s")
-    print(f"Speed: {(stats['complete'] * meta.piece_length / elapsed / 1024):.1f} KB/s")
-    print(f"Peers tried: {peer_attempts}")
+    if elapsed > 0:
+        speed_kbps = (stats['complete'] * meta.piece_length / elapsed / 1024)
+        print(f"Speed: {speed_kbps:.1f} KB/s ({speed_kbps / 1024:.2f} MB/s)")
+    print(f"Peers used: {total_peers_used} (max {MAX_PARALLEL_PEERS} parallel)")
+    print(f"Pipeline size: {PIPELINE_SIZE} requests")
     print()
     
     if completion == 100.0:

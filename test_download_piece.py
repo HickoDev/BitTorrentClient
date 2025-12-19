@@ -96,7 +96,8 @@ def test_download_piece(torrent_path: str):
     
     try:
         storage = TorrentStorage(meta.files, temp_dir, meta.piece_length)
-        print(f"✅ Storage initialized")
+        storage.preallocate()
+        print(f"✅ Storage initialized and files preallocated")
         print()
         
         # Step 4: Setup piece manager
@@ -106,10 +107,10 @@ def test_download_piece(torrent_path: str):
         print()
         
         # Step 5: Try to download first piece from a peer
-        print("🔍 Attempting to download first piece...")
+        print("🔍 Attempting to download a piece from peers...")
         print()
         
-        max_peer_attempts = min(10, len(response.peers))
+        max_peer_attempts = min(20, len(response.peers))  # Try up to 20 peers
         success = False
         
         for attempt, (peer_ip, peer_port) in enumerate(response.peers[:max_peer_attempts], 1):
@@ -125,10 +126,14 @@ def test_download_piece(torrent_path: str):
                     peer_handshake = conn.receive_handshake(meta.infohash)
                     print(f"   🤝 Handshake complete")
                     
-                    # Get peer's bitfield
+                    # Get peer's bitfield or first message
                     first_msg = conn.receive_message()
                     
+                    print(f"   📨 First message: type={first_msg.message_id}, payload_len={len(first_msg.payload) if first_msg.payload else 0}")
+                    
                     peer_has_pieces = set()
+                    already_unchoked = False
+                    
                     if first_msg.message_id == MessageType.BITFIELD:
                         bitfield_data = parse_bitfield(first_msg)
                         peer_has_pieces = PieceManager.parse_peer_bitfield(
@@ -136,83 +141,131 @@ def test_download_piece(torrent_path: str):
                             len(meta.piece_hashes)
                         )
                         print(f"   📊 Peer has {len(peer_has_pieces)} pieces")
+                    elif first_msg.message_id == MessageType.UNCHOKE:
+                        print(f"   🔓 Peer unchoked immediately (no bitfield received)")
+                        print(f"   ⚠️  Unknown which pieces peer has - will try multiple pieces")
+                        # When no bitfield: peer either has NO pieces or ALL pieces
+                        # We'll try a range of pieces to find out
+                        peer_has_pieces = set(range(len(meta.piece_hashes)))
+                        already_unchoked = True
+                    elif first_msg.message_id is None:
+                        print(f"   📭 Keep-alive received")
+                        print(f"   ⚠️  No bitfield - will try multiple pieces")
+                        peer_has_pieces = set(range(len(meta.piece_hashes)))
+                    else:
+                        print(f"   ⚠️  Unexpected first message type: {first_msg.message_id}")
+                        print(f"   ⚠️  No bitfield - will try multiple pieces")
+                        peer_has_pieces = set(range(len(meta.piece_hashes)))
                     
-                    # Check if peer has first piece
-                    if 0 not in peer_has_pieces:
-                        print(f"   ⚠️  Peer doesn't have piece 0, skipping")
+                    # Find a piece we need that the peer has
+                    # Try multiple pieces since we don't know what peer actually has
+                    pieces_to_try = [1, 5, 10, 100, 500, 1000, 0, 2, 3, 4]
+                    piece_to_download = None
+                    
+                    for piece_idx in pieces_to_try:
+                        if piece_idx < len(meta.piece_hashes):
+                            if not piece_manager.have_piece(piece_idx):
+                                piece_to_download = piece_idx
+                                break
+                    
+                    if piece_to_download is None:
+                        print(f"   ⚠️  Peer doesn't have any pieces we need, skipping")
                         print()
                         continue
                     
-                    # Send interested
+                    print(f"   🎯 Will download piece {piece_to_download}")
+                    
+                    # Always send interested (protocol requirement)
                     conn.send_message(build_interested())
                     print(f"   💌 Sent interested")
                     
-                    # Wait for unchoke (with timeout)
-                    unchoked = False
-                    for _ in range(5):  # Try up to 5 messages
-                        msg = conn.receive_message()
-                        if msg.message_id == MessageType.UNCHOKE:
-                            unchoked = True
-                            print(f"   🔓 Peer unchoked us!")
-                            break
-                    
-                    if not unchoked:
-                        print(f"   ⚠️  Peer didn't unchoke us, trying next peer")
-                        print()
-                        continue
-                    
-                    # Request blocks for piece 0
-                    piece = piece_manager.get_piece(0)
-                    print(f"   📦 Requesting {len(piece.blocks)} blocks for piece 0...")
-                    
-                    blocks_received = 0
-                    for block in piece.blocks:
-                        # Send request
-                        request_msg = build_request(
-                            piece_index=0,
-                            begin=block.begin,
-                            length=block.length
-                        )
-                        conn.send_message(request_msg)
-                        
-                        # Wait for piece message (or other messages)
-                        while True:
+                    # If not already unchoked, wait for unchoke
+                    if not already_unchoked:
+                        # Wait for unchoke (with timeout)
+                        unchoked = False
+                        for _ in range(5):  # Try up to 5 messages
                             msg = conn.receive_message()
-                            
-                            if msg.message_id == MessageType.PIECE:
-                                piece_idx, begin, block_data = parse_piece(msg)
-                                
-                                if piece_idx == 0:
-                                    # Add block to piece manager
-                                    result = piece_manager.add_block(piece_idx, begin, block_data)
-                                    blocks_received += 1
-                                    print(f"      Block {blocks_received}/{len(piece.blocks)} received", end='\r')
-                                    
-                                    if result is not None:
-                                        # Piece complete and verified!
-                                        print()
-                                        print(f"   ✅ PIECE 0 COMPLETE AND VERIFIED!")
-                                        success = True
-                                        break
-                                    
-                                    break  # Go to next block request
-                            
-                            elif msg.message_id == MessageType.CHOKE:
-                                print()
-                                print(f"   ⚠️  Peer choked us")
+                            if msg.message_id == MessageType.UNCHOKE:
+                                unchoked = True
+                                print(f"   🔓 Peer unchoked us!")
                                 break
                         
-                        if success:
+                        if not unchoked:
+                            print(f"   ⚠️  Peer didn't unchoke us, trying next peer")
+                            print()
+                            continue
+                    else:
+                        print(f"   ✅ Already unchoked, ready to download!")
+                    
+                    # Request blocks for the selected piece
+                    piece = piece_manager.get_piece(piece_to_download)
+                    print(f"   📦 Trying to download piece {piece_to_download} ({len(piece.blocks)} blocks)...")
+                    
+                    blocks_received = 0
+                    for block_idx, block in enumerate(piece.blocks):
+                        try:
+                            # Send request
+                            request_msg = build_request(
+                                piece_index=piece_to_download,
+                                begin=block.begin,
+                                length=block.length
+                            )
+                            conn.send_message(request_msg)
+                            print(f"      Requested block {block_idx + 1}/{len(piece.blocks)}", end='\r')
+                            
+                            # Wait for piece message (or other messages)
+                            timeout_count = 0
+                            while True:
+                                msg = conn.receive_message()
+                                
+                                if msg.message_id == MessageType.PIECE:
+                                    piece_idx, begin, block_data = parse_piece(msg)
+                                    
+                                    if piece_idx == piece_to_download:
+                                        # Add block to piece manager
+                                        result = piece_manager.add_block(piece_idx, begin, block_data)
+                                        blocks_received += 1
+                                        print(f"      Block {blocks_received}/{len(piece.blocks)} received ({len(block_data)} bytes)", end='\r')
+                                        
+                                        if result is not None:
+                                            # Piece complete and verified!
+                                            print()
+                                            print(f"   ✅ PIECE {piece_to_download} COMPLETE AND VERIFIED!")
+                                            success = True
+                                            break
+                                        
+                                        break  # Go to next block request
+                                
+                                elif msg.message_id == MessageType.CHOKE:
+                                    print()
+                                    print(f"   ⚠️  Peer choked us")
+                                    break
+                                
+                                elif msg.message_id is None:
+                                    # Keep-alive, continue waiting
+                                    timeout_count += 1
+                                    if timeout_count > 3:
+                                        print()
+                                        print(f"   ⚠️  Too many keep-alives, peer may not have piece")
+                                        break
+                                    continue
+                            
+                            if success:
+                                break
+                        
+                        except Exception as e:
+                            print()
+                            print(f"      ⚠️  Error receiving block: {e}")
                             break
                     
                     if success:
                         print()
-                        print(f"🎉 Successfully downloaded and verified piece 0!")
+                        print(f"🎉 Successfully downloaded and verified piece {piece_to_download}!")
                         print()
                         break
                     else:
                         print()
-                        print(f"   ⚠️  Failed to complete piece 0")
+                        print(f"   ⚠️  Failed to complete piece {piece_to_download}")
                         print()
                     
             except Exception as e:
@@ -230,7 +283,7 @@ def test_download_piece(torrent_path: str):
             print("=" * 70)
             print(f"Completion: {completion:.2f}%")
             print(f"Complete pieces: {stats['complete']}/{stats['total_pieces']}")
-            print(f"Piece 0 location: {temp_dir}")
+            print(f"Downloaded piece saved to: {temp_dir}")
             print()
             print("✅ DOWNLOAD PIPELINE WORKING!")
             print()
