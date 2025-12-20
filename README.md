@@ -45,7 +45,7 @@ python inspect_torrent.py ubuntu.torrent
 ## Installation
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/HickoDev/BitTorrentClient
 cd BittorentClient
 pip install -e ".[dev]"
 pytest  # Verify installation
@@ -163,3 +163,4 @@ MIT
 
 - [BitTorrent Protocol Specification (BEP 3)](http://www.bittorrent.org/beps/bep_0003.html)
 - [UDP Tracker Protocol (BEP 15)](http://www.bittorrent.org/beps/bep_0015.html)
+
